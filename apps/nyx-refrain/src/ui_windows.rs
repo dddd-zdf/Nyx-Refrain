@@ -140,6 +140,7 @@ impl FlyoutState {
 }
 
 struct App {
+    display_power: Option<std::rc::Rc<crate::display_power::Watcher>>,
     engine: Engine,
     settings: Arc<Mutex<Settings>>,
     manual_addr: String,
@@ -158,7 +159,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, autostart: bool) -> Self {
+    fn new(ctx: &egui::Context, autostart: bool, window: &winit::window::Window) -> Self {
         install_cjk_font(ctx);
         configure_styles(ctx);
 
@@ -177,6 +178,10 @@ impl App {
         let egui_ctx = ctx.clone();
         let engine = Engine::spawn(Arc::new(move || egui_ctx.request_repaint()));
         engine.attach_settings(settings.clone());
+        let follow = settings.lock().unwrap().follow_display_power;
+        let display_power = crate::display_power::watch(window, engine.clone(), follow)
+            .map_err(|e| eprintln!("display power: {e}"))
+            .ok();
         let params: SharedParams = Arc::new(Mutex::new(None));
         let flyout = Arc::new(Mutex::new(FlyoutState::default()));
 
@@ -207,6 +212,7 @@ impl App {
             )
             .map_err(|e| eprintln!("tray: {e}"))
             .ok(),
+            display_power,
             manual_addr,
             engine,
             settings,
@@ -292,6 +298,22 @@ impl App {
             .changed()
         {
             settings.resume_on_launch = resume_on_launch;
+            *settings_changed = true;
+        }
+
+        if ui
+            .add_enabled(
+                self.display_power.is_some(),
+                egui::Checkbox::new(
+                    &mut settings.follow_display_power,
+                    t(lang, Key::FollowDisplayPower),
+                ),
+            )
+            .on_hover_text(t(lang, Key::FollowDisplayPowerHint))
+            .changed()
+            && let Some(watcher) = &self.display_power
+        {
+            watcher.set_enabled(settings.follow_display_power);
             *settings_changed = true;
         }
 
@@ -1296,7 +1318,7 @@ mod tray {
                     let e_quit = e.clone();
                     tray_menu::apply_action(&action, &e, &s_clone, move || {
                         QUIT.store(true, Ordering::Relaxed);
-                        e_quit.send(Cmd::Shutdown);
+                        e_quit.send(Cmd::Suspend);
                         c_quit.send_viewport_cmd(egui::ViewportCommand::Close);
                     });
                     c.request_repaint();
@@ -1564,7 +1586,7 @@ impl Shell {
             window.theme(),
             None,
         );
-        let mut app = App::new(&self.ctx, self.autostart);
+        let mut app = App::new(&self.ctx, self.autostart, &window);
         app.rounded_corners = rounded_corners;
         self.state = Some(WindowState {
             window,
@@ -1876,7 +1898,7 @@ pub fn run() -> anyhow::Result<()> {
         stats: FrameStats::from_env(),
     };
     event_loop.run_app(&mut shell)?;
-    // Quit sent Shutdown: give the engine a moment to unmute the speakers and stop.
+    // Quit sent Suspend: give the engine a moment to unmute the speakers and stop.
     if let Some(state) = &shell.state {
         let since = Instant::now();
         while state.app.engine.snapshot().state != State::Idle

@@ -3,6 +3,8 @@
 
 mod audio_watch;
 mod autostart;
+#[cfg(windows)]
+mod display_power;
 mod engine;
 mod i18n;
 mod icons;
