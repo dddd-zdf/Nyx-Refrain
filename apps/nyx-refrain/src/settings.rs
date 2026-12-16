@@ -107,8 +107,8 @@ pub struct Settings {
     pub switched_output: Option<SwitchedOutput>,
     /// Reconnect to the saved device on launch if the app last exited while streaming.
     pub resume_on_launch: bool,
-    /// Windows: stop when the display powers off and restart the last selected device when it
-    /// wakes. Dimming the display does not count as powering it off.
+    /// Windows: let active playback finish after display off. On wake, stream to
+    /// the last selected device. Dimming does not count as powering off.
     #[cfg(windows)]
     pub follow_display_power: bool,
     /// Whether streaming was left on: set by Start, cleared only by an explicit Stop (quitting,

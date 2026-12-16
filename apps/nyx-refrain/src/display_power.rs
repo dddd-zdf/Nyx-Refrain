@@ -1,6 +1,7 @@
 //! Watch the Windows session display on the existing tray window's message loop.
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -35,7 +36,71 @@ impl DisplayState {
             _ => return None,
         };
         let previous = self.0.replace(Some(on))?;
-        (enabled && previous != on).then_some(if on { Cmd::DisplayWake } else { Cmd::Suspend })
+        (enabled && previous != on).then_some(if on {
+            Cmd::DisplayWake
+        } else {
+            Cmd::DisplayOff
+        })
+    }
+}
+
+/// The engine samples capture on its normal refresh tick and once at display off.
+/// Only a real off transition can arm a stop. A manual start gets a fresh policy.
+#[derive(Default)]
+pub struct Playback {
+    last_sound: Option<Instant>,
+    audible: Duration,
+    last_playback: Option<Instant>,
+    pending: bool,
+}
+
+impl Playback {
+    const GRACE: Duration = Duration::from_secs(60);
+
+    pub fn observe(&mut self, now: Instant, audible: Duration) {
+        if audible.is_zero() {
+            return;
+        }
+        if !self.recent_sound(now) {
+            self.audible = Duration::ZERO;
+        }
+        self.last_sound = Some(now);
+        self.audible += audible;
+        // A short chime shouldn't restart the silence countdown.
+        if self.audible >= Duration::from_secs(1) {
+            self.last_playback = Some(now);
+        }
+    }
+
+    fn recent_sound(&self, now: Instant) -> bool {
+        self.last_sound
+            .is_some_and(|t| now.duration_since(t) <= Duration::from_secs(1))
+    }
+
+    pub fn display_off(&mut self, now: Instant, playing: bool) {
+        // Allow a track change even without metadata. Now Playing can bridge
+        // a longer quiet passage, but a stale "playing" never extends the timer.
+        if !playing
+            && self
+                .last_playback
+                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(5))
+        {
+            self.last_playback = None;
+        }
+        self.pending = true;
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = false;
+    }
+
+    pub fn should_suspend(&self, now: Instant) -> bool {
+        // Give audio that just started a chance to qualify at the next tick.
+        self.pending
+            && !self.recent_sound(now)
+            && self
+                .last_playback
+                .is_none_or(|t| now.duration_since(t) >= Self::GRACE)
     }
 }
 
@@ -48,7 +113,9 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.set(enabled);
+        if self.enabled.replace(enabled) && !enabled {
+            self.engine.send(Cmd::CancelDisplayOff);
+        }
     }
 }
 
@@ -135,12 +202,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_stops_even_if_metadata_is_stuck_playing() {
+        let mut p = Playback::default();
+        let now = Instant::now();
+        p.display_off(now, true);
+        assert!(p.should_suspend(now));
+    }
+
+    #[test]
+    fn playback_can_start_just_before_display_off_and_resume_near_timeout() {
+        let mut p = Playback::default();
+        let start = Instant::now();
+        let tick = Duration::from_millis(500);
+        p.observe(start, tick);
+        p.display_off(start, false);
+        assert!(!p.should_suspend(start));
+        p.observe(start + tick, tick);
+        let deadline = start + tick + Duration::from_secs(60);
+        assert!(!p.should_suspend(deadline - tick));
+        p.observe(deadline - tick, tick);
+        assert!(!p.should_suspend(deadline));
+        p.observe(deadline, tick);
+        assert!(!p.should_suspend(deadline + Duration::from_secs(59)));
+        assert!(p.should_suspend(deadline + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn chimes_do_not_keep_a_stream_alive() {
+        let mut p = Playback::default();
+        let start = Instant::now();
+        p.observe(start, Duration::from_secs(2));
+        p.display_off(start, true);
+        for seconds in [10, 20, 30, 40, 50] {
+            p.observe(
+                start + Duration::from_secs(seconds),
+                Duration::from_millis(300),
+            );
+        }
+        assert!(p.should_suspend(start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn track_gaps_and_wake_or_disable() {
+        let start = Instant::now();
+        for (gap, playing, stop) in [(4, false, false), (10, false, true), (10, true, false)] {
+            let mut p = Playback::default();
+            p.observe(start, Duration::from_secs(2));
+            let off = start + Duration::from_secs(gap);
+            p.display_off(off, playing);
+            assert_eq!(p.should_suspend(off), stop);
+            p.cancel();
+            assert!(!p.should_suspend(start + Duration::from_secs(90)));
+        }
+    }
+
+    #[test]
     fn only_real_transitions_override_manual_control() {
         let state = DisplayState::default();
         for value in [1, 1, 2, 1, 42] {
             assert!(state.change(value, true).is_none());
         }
-        assert!(matches!(state.change(0, true), Some(Cmd::Suspend)));
+        assert!(matches!(state.change(0, true), Some(Cmd::DisplayOff)));
         for value in [0, 2, 0] {
             assert!(state.change(value, true).is_none());
         }
@@ -158,6 +280,6 @@ mod tests {
         assert!(matches!(state.change(1, true), Some(Cmd::DisplayWake)));
         let dim = DisplayState::default();
         assert!(dim.change(2, true).is_none());
-        assert!(matches!(dim.change(0, true), Some(Cmd::Suspend)));
+        assert!(matches!(dim.change(0, true), Some(Cmd::DisplayOff)));
     }
 }

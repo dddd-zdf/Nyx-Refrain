@@ -54,6 +54,7 @@ pub struct PipelineMetricsTracker {
     glitches: [AtomicU64; 3],
     feeder_gap_max_us: AtomicU64,
     ring_peak: AtomicU64,
+    audible_us: AtomicU64,
 }
 
 /// Which audible gap a [`PipelineMetricsTracker::record_glitch`] call reports.
@@ -89,7 +90,23 @@ impl PipelineMetricsTracker {
             glitches: Default::default(),
             feeder_gap_max_us: AtomicU64::new(0),
             ring_peak: AtomicU64::new(0),
+            audible_us: AtomicU64::new(0),
         }
+    }
+
+    /// Measure real input before resampling, dither or gap filling. Count time
+    /// rather than chunks so a change of capture device or rate is harmless.
+    pub(crate) fn observe_audio(&self, samples: &[f32], duration: std::time::Duration) {
+        const FLOOR: f32 = 0.000_316; // -70 dBFS
+        if samples.iter().any(|s| s.abs() > FLOOR) {
+            self.audible_us
+                .fetch_add(duration.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Duration of non-silent source chunks since the last read, per stream.
+    pub fn take_audible_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.audible_us.swap(0, Ordering::Relaxed))
     }
 
     /// Record current buffer fill level.

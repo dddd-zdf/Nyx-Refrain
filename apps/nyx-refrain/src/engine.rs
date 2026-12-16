@@ -53,6 +53,11 @@ pub enum Cmd {
     Stop,
     /// Quit or display off: stop without changing the manual launch preference.
     Suspend,
+    /// Stop once any playback already in progress falls silent.
+    #[cfg(windows)]
+    DisplayOff,
+    #[cfg(windows)]
+    CancelDisplayOff,
     /// Start the saved speaker on a new wake, independently of launch preferences.
     #[cfg(windows)]
     DisplayWake,
@@ -704,9 +709,11 @@ async fn run(
     let mut feedback = tokio::time::interval(Duration::from_secs(2));
     let mut refresh = tokio::time::interval(Duration::from_millis(500));
     let mut audio_watch = crate::audio_watch::AudioWatch::from_env();
+    #[cfg(windows)]
+    let mut playback = crate::display_power::Playback::default();
     let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<Vec<DeviceEntry>>();
     let (fw_tx, mut fw_rx) = mpsc::unbounded_channel::<Firewall>();
-    // Commands issued by the engine itself (resume attempts); never closes.
+    // Commands issued by the engine itself (resume attempts and auto-stop); never closes.
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<Cmd>();
     let mut resume: Option<Resume> = None;
     let mut resume_tick = tokio::time::interval(Duration::from_secs(1));
@@ -739,7 +746,22 @@ async fn run(
                         }
                     }
                     #[cfg(windows)]
+                    Cmd::DisplayOff => {
+                        let now = Instant::now();
+                        if let Some(r) = &running {
+                            playback.observe(now, r.metrics.take_audible_duration());
+                        }
+                        let playing = now_playing_rx.as_ref().is_some_and(|rx| rx.borrow().playing);
+                        playback.display_off(now, playing);
+                        if running.is_none() || playback.should_suspend(now) {
+                            let _ = internal_tx.send(Cmd::Suspend);
+                        }
+                    }
+                    #[cfg(windows)]
+                    Cmd::CancelDisplayOff => playback.cancel(),
+                    #[cfg(windows)]
                     Cmd::DisplayWake => {
+                        playback.cancel();
                         let saved = settings_ref.as_ref()
                             .is_some_and(|s| s.lock().is_ok_and(|s| s.has_saved_device()));
                         if saved && running.is_none() && resume.is_none() {
@@ -752,6 +774,8 @@ async fn run(
                             continue; // resume was cancelled since this attempt was queued
                         }
                         if !internal {
+                            #[cfg(windows)]
+                            { playback = Default::default(); }
                             resume = None;
                             remember_streaming(&settings_ref, true);
                         }
@@ -843,6 +867,8 @@ async fn run(
                         }
                     }
                     Cmd::Stop | Cmd::Suspend => {
+                        #[cfg(windows)]
+                        { playback = Default::default(); }
                         if user_stop {
                             remember_streaming(&settings_ref, false);
                         }
@@ -1217,6 +1243,14 @@ async fn run(
                         g.stats.discontinuities = m.capture_discontinuities;
                     }
                     audio_watch.sample(&r.metrics, &st, m.buffer_fill_packets);
+                    #[cfg(windows)]
+                    {
+                        let now = Instant::now();
+                        playback.observe(now, r.metrics.take_audible_duration());
+                        if playback.should_suspend(now) {
+                            let _ = internal_tx.send(Cmd::Suspend);
+                        }
+                    }
                     notifier.wake();
                 }
             }
@@ -1464,7 +1498,7 @@ mod tests {
             tx.send(Cmd::AttachSettings(settings.clone())).unwrap();
             tx.send(Cmd::DisplayWake).unwrap();
             tx.send(Cmd::DisplayWake).unwrap();
-            tx.send(Cmd::Suspend).unwrap();
+            tx.send(Cmd::DisplayOff).unwrap();
             drop(tx);
             run(rx, shared, Arc::new(record)).await;
             assert_eq!(*states.lock().unwrap(), [State::Connecting, State::Idle]);

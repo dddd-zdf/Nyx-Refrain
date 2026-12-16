@@ -161,6 +161,7 @@ impl PipelineProcessor {
         // 1. Channel downmix to stereo f32
         let mut downmix = std::mem::take(&mut self.downmix_buf);
         downmix_to_stereo(&chunk.data, chunk.channels, &mut downmix);
+        self.metrics.observe_audio(&downmix, chunk.duration());
 
         // 2. Clock drift compensation
         if let Some(queue) = &mut self.queue {
@@ -410,6 +411,25 @@ mod tests {
     use super::*;
     use crate::metrics::PipelineMetricsTracker;
     use capture::sources::sine::SineSource;
+
+    #[test]
+    fn activity_counts_only_audible_input_even_across_a_capture_gap() {
+        let metrics = Arc::new(PipelineMetricsTracker::new(DEFAULT_RING_BUFFER_PACKETS));
+        let mut proc = PipelineProcessor::new(44100, metrics.clone(), None).unwrap();
+        let mut packets = Vec::new();
+        let start = Instant::now();
+        for (ms, level) in [(0, 0.0), (10, 0.00001), (100, -0.001), (110, 0.25)] {
+            let chunk = AudioChunk::new(
+                vec![level; 882],
+                44100,
+                2,
+                start + Duration::from_millis(ms),
+            );
+            proc.process_chunk(&chunk, 16, &mut packets).unwrap();
+        }
+        assert_eq!(metrics.take_audible_duration(), Duration::from_millis(20));
+        assert_eq!(metrics.take_audible_duration(), Duration::ZERO);
+    }
 
     #[test]
     fn test_pipeline_processor_48k_to_44k_packetization() {

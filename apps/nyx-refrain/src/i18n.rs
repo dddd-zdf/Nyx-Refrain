@@ -311,11 +311,11 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::FollowDisplayPower) => "Follow display power",
         #[cfg(windows)]
         (Lang::ZhCn, Key::FollowDisplayPowerHint) => {
-            "关屏时停止推流，亮屏时向上次选择的音箱推流。手动操作保持有效，直到下次关屏或亮屏。"
+            "关屏时若正在播放，推流将持续到连续静音 60 秒，否则立即停止。亮屏时向上次选择的音箱推流。"
         }
         #[cfg(windows)]
         (Lang::En, Key::FollowDisplayPowerHint) => {
-            "Stop when the display turns off and stream to the last selected speaker on wake. Manual changes last until the next transition."
+            "When the display turns off, stop if idle or keep streaming until 60 seconds of silence. On wake, stream to the last selected speaker."
         }
 
         (Lang::ZhCn, Key::CaptureModeEndpoint) => "使用设备回环采集",
